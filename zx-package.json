@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "name": "ziran/python-statistics",
+  "license": "BSD-3-Clause",
+  "description": "Python interfaces for statistics.",
+  "dependencies": {
+    "ziran/python": "fdb2dcc7080e6e6177c0bc1f550f3ac6fb334f2d",
+    "ziran/python-random": "6220c1707613d57cc73331597049e339576b4d74",
+    "ziran/statistics": "9cdc3c6ba0f04a47ce6e4b0f961fa51d3215be12"
+  },
+  "entries": {
+    "statistics": {
+      "source": "statistics.c",
+      "kind": "library"
+    }
+  },
+  "assets": [
+    "LICENSE"
+  ]
+}

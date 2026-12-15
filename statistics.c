@@ -1,4 +1,6 @@
-#include "py_common.h"
+#include "../statistics/density.h"
+#include "../statistics/moments.h"
+#include "../python/py_common.h"
 #include <zx.h>
 
 static double *read_doubles(zx_value iterable, size_t *out_n) {
@@ -24,12 +26,9 @@ static zx_value st_mean(zx_value ctx, zx_value args) {
   (void)ctx;
   size_t n = 0;
   double *xs = read_doubles(zxv_get(args, zxv_number(0)), &n);
-  double s = 0.0;
-  for (size_t i = 0; i < n; i++) {
-    s += xs[i];
-  }
+  double mean = ziran_mean(xs, n);
   free(xs);
-  return zxv_number(s / (double)n);
+  return zxv_number(mean);
 }
 
 static zx_value st_geometric_mean(zx_value ctx, zx_value args) {
@@ -129,24 +128,6 @@ static zx_value st_mode(zx_value ctx, zx_value args) {
   return zxv_get(modes, zxv_number(0));
 }
 
-static double calc_var(const double *xs, size_t n, int ddof, double center,
-                       int has_center) {
-  double mu = center;
-  if (!has_center) {
-    double s = 0.0;
-    for (size_t i = 0; i < n; i++) {
-      s += xs[i];
-    }
-    mu = s / (double)n;
-  }
-  double ss = 0.0;
-  for (size_t i = 0; i < n; i++) {
-    double d = xs[i] - mu;
-    ss += d * d;
-  }
-  return ss / (double)(n - (size_t)ddof);
-}
-
 static zx_value st_var_impl(zx_value args, int ddof, int do_sqrt) {
   zx_value kw;
   size_t argc = py_split_args(args, &kw);
@@ -158,7 +139,8 @@ static zx_value st_var_impl(zx_value args, int ddof, int do_sqrt) {
   }
   zx_value cval = py_arg(args, argc, 1, kw, ddof ? "xbar" : "mu", zxv_null());
   int has_c = !py_absent(cval);
-  double v = calc_var(xs, n, ddof, has_c ? zxv_as_number(cval) : 0.0, has_c);
+  double mean = has_c ? zxv_as_number(cval) : ziran_mean(xs, n);
+  double v = ziran_centered_product(xs, xs, n, mean, mean) / (n - ddof);
   free(xs);
   return zxv_number(do_sqrt ? sqrt(v) : v);
 }
@@ -231,17 +213,8 @@ static zx_value st_covariance(zx_value ctx, zx_value args) {
     py_throw("StatisticsError",
              "covariance requires two equal-length inputs with >= 2 elements");
   }
-  double mx = 0.0, my = 0.0;
-  for (size_t i = 0; i < nx; i++) {
-    mx += xs[i];
-    my += ys[i];
-  }
-  mx /= (double)nx;
-  my /= (double)nx;
-  double sxy = 0.0;
-  for (size_t i = 0; i < nx; i++) {
-    sxy += (xs[i] - mx) * (ys[i] - my);
-  }
+  double mx = ziran_mean(xs, nx), my = ziran_mean(ys, ny);
+  double sxy = ziran_centered_product(xs, ys, nx, mx, my);
   free(xs);
   free(ys);
   return zxv_number(sxy / (double)(nx - 1));
@@ -258,20 +231,10 @@ static zx_value st_correlation(zx_value ctx, zx_value args) {
     py_throw("StatisticsError",
              "correlation requires two equal-length inputs with >= 2 elements");
   }
-  double mx = 0.0, my = 0.0;
-  for (size_t i = 0; i < nx; i++) {
-    mx += xs[i];
-    my += ys[i];
-  }
-  mx /= (double)nx;
-  my /= (double)nx;
-  double sxx = 0.0, syy = 0.0, sxy = 0.0;
-  for (size_t i = 0; i < nx; i++) {
-    double dx = xs[i] - mx, dy = ys[i] - my;
-    sxx += dx * dx;
-    syy += dy * dy;
-    sxy += dx * dy;
-  }
+  double mx = ziran_mean(xs, nx), my = ziran_mean(ys, ny);
+  double sxy = ziran_centered_product(xs, ys, nx, mx, my);
+  double sxx = ziran_centered_product(xs, xs, nx, mx, mx);
+  double syy = ziran_centered_product(ys, ys, ny, my, my);
   free(xs);
   free(ys);
   if (sxx == 0.0 || syy == 0.0) {
@@ -291,19 +254,9 @@ static zx_value st_linear_regression(zx_value ctx, zx_value args) {
     py_throw("StatisticsError",
              "linear_regression requires equal-length inputs with >= 2 elements");
   }
-  double mx = 0.0, my = 0.0;
-  for (size_t i = 0; i < nx; i++) {
-    mx += xs[i];
-    my += ys[i];
-  }
-  mx /= (double)nx;
-  my /= (double)nx;
-  double sxx = 0.0, sxy = 0.0;
-  for (size_t i = 0; i < nx; i++) {
-    double dx = xs[i] - mx;
-    sxx += dx * dx;
-    sxy += dx * (ys[i] - my);
-  }
+  double mx = ziran_mean(xs, nx), my = ziran_mean(ys, ny);
+  double sxy = ziran_centered_product(xs, ys, nx, mx, my);
+  double sxx = ziran_centered_product(xs, xs, nx, mx, mx);
   free(xs);
   free(ys);
   if (sxx == 0.0) {
@@ -388,113 +341,43 @@ static Value st_weighted(Value harmonic, Value args) {
   return zx(zx_truth(harmonic) ? total / sum : sum / total);
 }
 
-enum Kernel {
-  GAUSSIAN,
-  LOGISTIC,
-  SIGMOID,
-  RECTANGULAR,
-  TRIANGULAR,
-  PARABOLIC,
-  QUARTIC,
-  TRIWEIGHT,
-  COSINE
-};
-
 static int read_kernel(Value name) {
   if (zx_equal(name, "normal") || zx_equal(name, "gauss")) {
-    return GAUSSIAN;
+    return ZIRAN_KERNEL_GAUSSIAN;
   }
   if (zx_equal(name, "logistic")) {
-    return LOGISTIC;
+    return ZIRAN_KERNEL_LOGISTIC;
   }
   if (zx_equal(name, "sigmoid")) {
-    return SIGMOID;
+    return ZIRAN_KERNEL_SIGMOID;
   }
   if (zx_equal(name, "rectangular") || zx_equal(name, "uniform")) {
-    return RECTANGULAR;
+    return ZIRAN_KERNEL_RECTANGULAR;
   }
   if (zx_equal(name, "triangular")) {
-    return TRIANGULAR;
+    return ZIRAN_KERNEL_TRIANGULAR;
   }
   if (zx_equal(name, "parabolic") || zx_equal(name, "epanechnikov")) {
-    return PARABOLIC;
+    return ZIRAN_KERNEL_PARABOLIC;
   }
   if (zx_equal(name, "quartic") || zx_equal(name, "biweight")) {
-    return QUARTIC;
+    return ZIRAN_KERNEL_QUARTIC;
   }
   if (zx_equal(name, "triweight")) {
-    return TRIWEIGHT;
+    return ZIRAN_KERNEL_TRIWEIGHT;
   }
   if (zx_equal(name, "cosine")) {
-    return COSINE;
+    return ZIRAN_KERNEL_COSINE;
   }
   py_throw("StatisticsError", "unknown kernel name");
   return -1;
-}
-
-// Each density and its antiderivative share the same support. Values outside
-// a bounded kernel contribute exactly zero or one to the cumulative estimate.
-static double kernel_value(int kind, double x, int cdf) {
-  double t = x * x;
-  if (kind == GAUSSIAN) {
-    return cdf ? .5 * erfc(-x / sqrt(2)) : exp(-.5 * t) / sqrt(2 * M_PI);
-  }
-  if (kind == LOGISTIC) {
-    double e = exp(-fabs(x));
-    return cdf ? (x < 0 ? e : 1) / (1 + e) : e / ((1 + e) * (1 + e));
-  }
-  if (kind == SIGMOID) {
-    return cdf ? 2 * atan(exp(x)) / M_PI : 1 / (M_PI * cosh(x));
-  }
-  if (fabs(x) > 1) {
-    return cdf && x > 0;
-  }
-  switch (kind) {
-  case RECTANGULAR:
-    return cdf ? .5 * (1 + x) : .5;
-  case TRIANGULAR:
-    return cdf ? .5 + x * (1 - .5 * fabs(x)) : 1 - fabs(x);
-  case PARABOLIC:
-    return cdf ? .5 + x * (.75 - .25 * t) : .75 * (1 - t);
-  case QUARTIC:
-    return cdf ? .5 + x * (15. / 16 + t * (-5. / 8 + t * 3. / 16))
-               : 15. / 16 * (1 - t) * (1 - t);
-  case TRIWEIGHT:
-    return cdf ? .5 + 35. / 32 * x * (1 + t * (-1 + t * (.6 - t / 7)))
-               : 35. / 32 * (1 - t) * (1 - t) * (1 - t);
-  default:
-    return cdf ? .5 * (1 + sin(M_PI_2 * x)) : M_PI_4 * cos(M_PI_2 * x);
-  }
 }
 
 static double kernel_inverse(int kind, double p) {
   if (!(p > 0 && p < 1)) {
     py_throw("StatisticsError", "p must be in the range 0.0 < p < 1.0");
   }
-  if (kind == LOGISTIC) {
-    return log(p / (1 - p));
-  }
-  if (kind == SIGMOID) {
-    return log(tan(M_PI_2 * p));
-  }
-  if (p == .5) {
-    return 0;
-  }
-  // Invert the lower tail to avoid cancellation as p approaches one. Forty
-  // standard deviations covers even the smallest positive binary64 probability.
-  double target = p > .5 ? 1 - p : p, lo = kind == GAUSSIAN ? -40 : -1, hi = 0;
-  for (int i = 0; i < 80; i++) {
-    double mid = (lo + hi) * .5;
-    if (mid == lo || mid == hi) {
-      break;
-    }
-    if (kernel_value(kind, mid, 1) < target) {
-      lo = mid;
-    } else {
-      hi = mid;
-    }
-  }
-  return (p > .5 ? -.5 : .5) * (lo + hi);
+  return ziran_kernel_quantile(kind, p);
 }
 
 static Value kde_eval(Value ctx, Value args) {
@@ -511,7 +394,7 @@ static Value kde_eval(Value ctx, Value args) {
   }
   double x = zx_number(zx_get(args, 0)), sum = 0;
   for (int i = 0; i < n; i++) {
-    sum += kernel_value(kind, (x - zx_number(zx_get(data, i))) / h, cdf);
+    sum += ziran_kernel_value(kind, (x - zx_number(zx_get(data, i))) / h, cdf);
   }
   return zx(sum / (cdf ? n : n * h));
 }
@@ -534,7 +417,8 @@ static Value st_kde(Value sampling, Value args) {
   Value ctx = zx_props("data", data, "kernel", kind, "bandwidth", h);
   if (zx_truth(sampling)) {
     Value seed = py_arg(args, argc, 3, kw, "seed", zx_null());
-    zx_set(ctx, "rng", zx_call(zxv_import("./random.c", "Random"), seed));
+    zx_set(ctx, "rng",
+           zx_call(zxv_import("../python-random/random.c", "Random"), seed));
   } else {
     zx_set(ctx, "cdf", py_arg(args, argc, 3, kw, "cumulative", zx_bool(0)));
   }
@@ -549,18 +433,7 @@ static double normal_overlap(double m, double s, Value other) {
   if (v == 0 || s == 0) {
     py_throw("StatisticsError", "overlap requires nonzero standard deviations");
   }
-  if (s == v) {
-    return erfc(fabs(m - u) / (2 * sqrt(2) * s));
-  }
-  double dv = v * v - s * s, a = m * v * v - u * s * s,
-         b = s * v * sqrt((m - u) * (m - u) + dv * log((v * v) / (s * s)));
-  double overlap = 1;
-  for (int sign = -1; sign <= 1; sign += 2) {
-    double x = (a + sign * b) / dv;
-    overlap -= fabs(kernel_value(GAUSSIAN, (x - m) / s, 1) -
-                    kernel_value(GAUSSIAN, (x - u) / v, 1));
-  }
-  return overlap;
+  return ziran_normal_overlap(m, s, u, v);
 }
 
 static Value normal_method(Value ctx, Value args) {
@@ -577,19 +450,23 @@ static Value normal_method(Value ctx, Value args) {
     Value draw = zx_null(), out = zx_array();
     if (samples) {
       Value seed = py_arg(args, argc, 1, kw, "seed", zx_null());
-      draw = py_absent(seed)
-                 ? zxv_import("./random.c", "random")
-                 : zx_get(zx_call(zxv_import("./random.c", "Random"), seed), "random");
+      draw =
+          py_absent(seed)
+              ? zxv_import("../python-random/random.c", "random")
+              : zx_get(zx_call(zxv_import("../python-random/random.c", "Random"), seed),
+                       "random");
     }
     for (int i = samples ? 0 : 1; i < n; i++) {
       double p = samples ? zx_number(zx_call(draw)) : (double)i / n;
-      zx_set(out, zx_length(out), mu + sigma * kernel_inverse(GAUSSIAN, p));
+      zx_set(out, zx_length(out),
+             mu + sigma * kernel_inverse(ZIRAN_KERNEL_GAUSSIAN, p));
     }
     return out;
   }
   if (zx_equal(method, "inv_cdf")) {
-    return zx(mu + sigma * kernel_inverse(GAUSSIAN, zx_number(py_require_arg(
-                                                        args, argc, 0, kw, "p"))));
+    return zx(
+        mu + sigma * kernel_inverse(ZIRAN_KERNEL_GAUSSIAN,
+                                    zx_number(py_require_arg(args, argc, 0, kw, "p"))));
   }
   if (sigma == 0) {
     py_throw("StatisticsError", "standard deviation must be non-zero");
@@ -599,7 +476,7 @@ static Value normal_method(Value ctx, Value args) {
     return zx(z);
   }
   int cdf = zx_equal(method, "cdf");
-  return zx(kernel_value(GAUSSIAN, z, cdf) / (cdf ? 1 : sigma));
+  return zx(ziran_kernel_value(ZIRAN_KERNEL_GAUSSIAN, z, cdf) / (cdf ? 1 : sigma));
 }
 
 static Value normal_ctor(Value from_samples, Value args) {
@@ -634,7 +511,7 @@ static void zx_module_init(void) {
   zx_set(error, "kind", "StatisticsError");
   zx_set(error, "__name__", "StatisticsError");
   zx_set(error, "__base__",
-         zx_get(zxv_import("./exceptions.c", "types"), "ValueError"));
+         zx_get(zxv_import("../python/exceptions.c", "types"), "ValueError"));
   zxv_export("StatisticsError", error, "(message?: string) => any");
   Value dist = zxv_bind(normal_ctor, zx_bool(0));
   zx_set(dist, "from_samples", zxv_bind(normal_ctor, zx_bool(1)));
