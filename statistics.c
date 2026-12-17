@@ -4,7 +4,9 @@
 #include <zx.h>
 
 static double *read_doubles(zx_value iterable, size_t *out_n) {
-  zx_value arr = py_to_array(iterable);
+  /* The C buffer below is already an independent copy. Reading a Python
+   * list directly avoids allocating and entering a redundant array snapshot. */
+  zx_value arr = zxv_is_array(iterable) ? iterable : py_to_array(iterable);
   size_t n = (size_t)zxv_length(arr);
   if (n == 0) {
     py_throw("StatisticsError", "statistics requires at least one data point");
@@ -25,10 +27,16 @@ static int cmp_double(const void *a, const void *b) {
 static zx_value st_mean(zx_value ctx, zx_value args) {
   (void)ctx;
   size_t n = 0;
-  double *xs = read_doubles(zxv_get(args, zxv_number(0)), &n);
+  zx_value data = py_to_array(zxv_get(args, zxv_number(0)));
+  double *xs = read_doubles(data, &n);
+  int floating = 0;
+  for (size_t i = 0; i < n; i++) {
+    floating |= py_is_float(zxv_get(data, zxv_number((double)i)));
+  }
   double mean = ziran_mean(xs, n);
   free(xs);
-  return zxv_number(mean);
+  return floating || !isfinite(mean) || floor(mean) != mean ? py_float(ctx, mean)
+                                                            : zxv_number(mean);
 }
 
 static zx_value st_geometric_mean(zx_value ctx, zx_value args) {
@@ -45,7 +53,7 @@ static zx_value st_geometric_mean(zx_value ctx, zx_value args) {
     s += log(xs[i]);
   }
   free(xs);
-  return zxv_number(exp(s / (double)n));
+  return py_float(ctx, exp(s / (double)n));
 }
 
 static zx_value st_median_kind(zx_value args, int kind) {
@@ -128,11 +136,16 @@ static zx_value st_mode(zx_value ctx, zx_value args) {
   return zxv_get(modes, zxv_number(0));
 }
 
-static zx_value st_var_impl(zx_value args, int ddof, int do_sqrt) {
+static zx_value st_var_impl(zx_value ctx, zx_value args, int ddof, int do_sqrt) {
   zx_value kw;
   size_t argc = py_split_args(args, &kw);
   size_t n = 0;
-  double *xs = read_doubles(py_require_arg(args, argc, 0, kw, "data"), &n);
+  zx_value data = py_to_array(py_require_arg(args, argc, 0, kw, "data"));
+  double *xs = read_doubles(data, &n);
+  int floating = do_sqrt;
+  for (size_t i = 0; i < n; i++) {
+    floating |= py_is_float(zxv_get(data, zxv_number((double)i)));
+  }
   if (n <= (size_t)ddof) {
     free(xs);
     py_throw("StatisticsError", "variance requires more data points");
@@ -142,27 +155,30 @@ static zx_value st_var_impl(zx_value args, int ddof, int do_sqrt) {
   double mean = has_c ? zxv_as_number(cval) : ziran_mean(xs, n);
   double v = ziran_centered_product(xs, xs, n, mean, mean) / (n - ddof);
   free(xs);
-  return zxv_number(do_sqrt ? sqrt(v) : v);
+  double result = do_sqrt ? sqrt(v) : v;
+  return floating || !isfinite(result) || floor(result) != result
+             ? py_float(ctx, result)
+             : zxv_number(result);
 }
 
 static zx_value st_pvariance(zx_value ctx, zx_value args) {
   (void)ctx;
-  return st_var_impl(args, 0, 0);
+  return st_var_impl(ctx, args, 0, 0);
 }
 
 static zx_value st_pstdev(zx_value ctx, zx_value args) {
   (void)ctx;
-  return st_var_impl(args, 0, 1);
+  return st_var_impl(ctx, args, 0, 1);
 }
 
 static zx_value st_variance(zx_value ctx, zx_value args) {
   (void)ctx;
-  return st_var_impl(args, 1, 0);
+  return st_var_impl(ctx, args, 1, 0);
 }
 
 static zx_value st_stdev(zx_value ctx, zx_value args) {
   (void)ctx;
-  return st_var_impl(args, 1, 1);
+  return st_var_impl(ctx, args, 1, 1);
 }
 
 static zx_value st_quantiles(zx_value ctx, zx_value args) {
@@ -217,7 +233,7 @@ static zx_value st_covariance(zx_value ctx, zx_value args) {
   double sxy = ziran_centered_product(xs, ys, nx, mx, my);
   free(xs);
   free(ys);
-  return zxv_number(sxy / (double)(nx - 1));
+  return py_float(ctx, sxy / (double)(nx - 1));
 }
 
 static zx_value st_correlation(zx_value ctx, zx_value args) {
@@ -240,7 +256,7 @@ static zx_value st_correlation(zx_value ctx, zx_value args) {
   if (sxx == 0.0 || syy == 0.0) {
     py_throw("StatisticsError", "at least one of the inputs is constant");
   }
-  return zxv_number(sxy / sqrt(sxx * syy));
+  return py_float(ctx, sxy / sqrt(sxx * syy));
 }
 
 static zx_value st_linear_regression(zx_value ctx, zx_value args) {
@@ -294,10 +310,12 @@ static Value st_median_grouped(Value ctx, Value args) {
     last++;
   }
   free(xs);
-  return zx(middle - interval / 2 + interval * (n * .5 - first) / (last - first));
+  return py_float(ctx,
+                  middle - interval / 2 + interval * (n * .5 - first) / (last - first));
 }
 
-static Value st_weighted(Value harmonic, Value args) {
+static Value st_weighted(Value ctx, Value args) {
+  Value harmonic = py_numeric_payload(ctx);
   Value kw;
   size_t argc = py_split_args(args, &kw);
   Value data = py_to_array(py_require_arg(args, argc, 0, kw, "data"));
@@ -338,7 +356,7 @@ static Value st_weighted(Value harmonic, Value args) {
     py_throw("StatisticsError", "sum of weights must be non-zero");
   }
   sum += correction;
-  return zx(zx_truth(harmonic) ? total / sum : sum / total);
+  return py_float(ctx, zx_truth(harmonic) ? total / sum : sum / total);
 }
 
 static int read_kernel(Value name) {
@@ -386,7 +404,8 @@ static Value kde_eval(Value ctx, Value args) {
   double h = zx_number(zx_get(ctx, "bandwidth"));
   if (!py_absent(rng)) {
     double x = zx_number(zx_method(rng, "choice", data));
-    return zx(x + h * kernel_inverse(kind, zx_number(zx_method(rng, "random"))));
+    return py_float(ctx,
+                    x + h * kernel_inverse(kind, zx_number(zx_method(rng, "random"))));
   }
   int n = (int)zx_length(data);
   if (!n) {
@@ -396,10 +415,11 @@ static Value kde_eval(Value ctx, Value args) {
   for (int i = 0; i < n; i++) {
     sum += ziran_kernel_value(kind, (x - zx_number(zx_get(data, i))) / h, cdf);
   }
-  return zx(sum / (cdf ? n : n * h));
+  return py_float(ctx, sum / (cdf ? n : n * h));
 }
 
-static Value st_kde(Value sampling, Value args) {
+static Value st_kde(Value context, Value args) {
+  Value sampling = py_numeric_payload(context);
   Value kw;
   size_t argc = py_split_args(args, &kw);
   Value data = py_require_arg(args, argc, 0, kw, "data");
@@ -407,14 +427,15 @@ static Value st_kde(Value sampling, Value args) {
   if (!zx_length(data)) {
     py_throw("StatisticsError", "empty data sequence");
   }
-  if (!zxv_is_number(zx_get(data, 0))) {
+  if (!py_is_real(zx_get(data, 0))) {
     py_throw("TypeError", "data sequence must contain ints or floats");
   }
   if (h <= 0) {
     py_throw("StatisticsError", "bandwidth must be positive");
   }
   int kind = read_kernel(py_arg(args, argc, 2, kw, "kernel", zx("normal")));
-  Value ctx = zx_props("data", data, "kernel", kind, "bandwidth", h);
+  Value ctx = zx_props("data", data, "kernel", kind, "bandwidth", h, "$float",
+                       py_numeric_factory(context));
   if (zx_truth(sampling)) {
     Value seed = py_arg(args, argc, 3, kw, "seed", zx_null());
     zx_set(ctx, "rng",
@@ -505,7 +526,32 @@ static Value normal_ctor(Value from_samples, Value args) {
   return self;
 }
 
+static Value python_numeric(Value unused, Value args) {
+  (void)unused;
+  Value factory = zx_get(args, 0), ctx = py_numeric_context(factory, zx_undefined());
+  Value result = zx_object();
+  zx_set(result, "mean", zxv_bind(st_mean, ctx));
+  zx_set(result, "geometric_mean", zxv_bind(st_geometric_mean, ctx));
+  zx_set(result, "pvariance", zxv_bind(st_pvariance, ctx));
+  zx_set(result, "pstdev", zxv_bind(st_pstdev, ctx));
+  zx_set(result, "variance", zxv_bind(st_variance, ctx));
+  zx_set(result, "stdev", zxv_bind(st_stdev, ctx));
+  zx_set(result, "covariance", zxv_bind(st_covariance, ctx));
+  zx_set(result, "correlation", zxv_bind(st_correlation, ctx));
+  zx_set(result, "median_grouped", zxv_bind(st_median_grouped, ctx));
+  zx_set(result, "fmean",
+         zxv_bind(st_weighted, py_numeric_context(factory, zx_bool(0))));
+  zx_set(result, "harmonic_mean",
+         zxv_bind(st_weighted, py_numeric_context(factory, zx_bool(1))));
+  zx_set(result, "kde", zxv_bind(st_kde, py_numeric_context(factory, zx_bool(0))));
+  zx_set(result, "kde_random",
+         zxv_bind(st_kde, py_numeric_context(factory, zx_bool(1))));
+  return result;
+}
+
 static void zx_module_init(void) {
+  zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()),
+             "(wrap: (value: number) => any) => any");
   Value type = zx_object(), error = zxv_bind(statistics_error, type);
   zx_set(type, "cls", error);
   zx_set(error, "kind", "StatisticsError");
