@@ -439,7 +439,7 @@ static Value st_kde(Value context, Value args) {
   if (zx_truth(sampling)) {
     Value seed = py_arg(args, argc, 3, kw, "seed", zx_null());
     zx_set(ctx, "rng",
-           zx_call(zxv_import("../python-random/random.c", "Random"), seed));
+           zx_call(zxv_import("ziran/python-random/random.c", "Random"), seed));
   } else {
     zx_set(ctx, "cdf", py_arg(args, argc, 3, kw, "cumulative", zx_bool(0)));
   }
@@ -473,8 +473,8 @@ static Value normal_method(Value ctx, Value args) {
       Value seed = py_arg(args, argc, 1, kw, "seed", zx_null());
       draw =
           py_absent(seed)
-              ? zxv_import("../python-random/random.c", "random")
-              : zx_get(zx_call(zxv_import("../python-random/random.c", "Random"), seed),
+              ? zxv_import("ziran/python-random/random.c", "random")
+              : zx_get(zx_call(zxv_import("ziran/python-random/random.c", "Random"), seed),
                        "random");
     }
     for (int i = samples ? 0 : 1; i < n; i++) {
@@ -557,7 +557,7 @@ static void zx_module_init(void) {
   zx_set(error, "kind", "StatisticsError");
   zx_set(error, "__name__", "StatisticsError");
   zx_set(error, "__base__",
-         zx_get(zxv_import("../python/exceptions.c", "types"), "ValueError"));
+         zx_get(zxv_import("ziran/python/exceptions.c", "types"), "ValueError"));
   zxv_export("StatisticsError", error, "(message?: string) => any");
   Value dist = zxv_bind(normal_ctor, zx_bool(0));
   zx_set(dist, "from_samples", zxv_bind(normal_ctor, zx_bool(1)));
