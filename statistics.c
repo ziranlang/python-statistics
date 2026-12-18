@@ -550,55 +550,35 @@ static Value python_numeric(Value unused, Value args) {
 }
 
 static void zx_module_init(void) {
-  zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()),
-             "(wrap: (value: number) => any) => any");
+  zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()));
   Value type = zx_object(), error = zxv_bind(statistics_error, type);
   zx_set(type, "cls", error);
   zx_set(error, "kind", "StatisticsError");
   zx_set(error, "__name__", "StatisticsError");
   zx_set(error, "__base__",
          zx_get(zxv_import("ziran/python/exceptions.c", "types"), "ValueError"));
-  zxv_export("StatisticsError", error, "(message?: string) => any");
+  zxv_export("StatisticsError", error);
   Value dist = zxv_bind(normal_ctor, zx_bool(0));
   zx_set(dist, "from_samples", zxv_bind(normal_ctor, zx_bool(1)));
-  zxv_export("NormalDist", dist,
-             "{ (mu?: number, sigma?: number): any; from_samples(data: any): any }");
-  zxv_export("median_grouped", zxv_bind(st_median_grouped, zx_null()),
-             "(data: any, interval?: number) => number");
-  zxv_export("kde", zxv_bind(st_kde, zx_bool(0)),
-             "(data: any, h: number, kernel?: string, cumulative?: boolean) => "
-             "(x: number) => number");
-  zxv_export("kde_random", zxv_bind(st_kde, zx_bool(1)),
-             "(data: any, h: number, kernel?: string, seed?: any) => () => number");
-  zxv_export("mean", zxv_bind(st_mean, zxv_undefined()), "(data: any) => number");
-  zxv_export("fmean", zxv_bind(st_weighted, zx_bool(0)),
-             "(data: any, weights?: any) => number");
-  zxv_export("geometric_mean", zxv_bind(st_geometric_mean, zxv_undefined()),
-             "(data: any) => number");
-  zxv_export("harmonic_mean", zxv_bind(st_weighted, zx_bool(1)),
-             "(data: any, weights?: any) => number");
-  zxv_export("median", zxv_bind(st_median, zxv_undefined()), "(data: any) => number");
-  zxv_export("median_low", zxv_bind(st_median_low, zxv_undefined()),
-             "(data: any) => number");
-  zxv_export("median_high", zxv_bind(st_median_high, zxv_undefined()),
-             "(data: any) => number");
-  zxv_export("mode", zxv_bind(st_mode, zxv_undefined()), "(data: any) => any");
-  zxv_export("multimode", zxv_bind(st_multimode, zxv_undefined()),
-             "(data: any) => any[]");
-  zxv_export("pvariance", zxv_bind(st_pvariance, zxv_undefined()),
-             "(data: any, mu?: number) => number");
-  zxv_export("pstdev", zxv_bind(st_pstdev, zxv_undefined()),
-             "(data: any, mu?: number) => number");
-  zxv_export("variance", zxv_bind(st_variance, zxv_undefined()),
-             "(data: any, xbar?: number) => number");
-  zxv_export("stdev", zxv_bind(st_stdev, zxv_undefined()),
-             "(data: any, xbar?: number) => number");
-  zxv_export("quantiles", zxv_bind(st_quantiles, zxv_undefined()),
-             "(data: any, n?: number, method?: string) => number[]");
-  zxv_export("covariance", zxv_bind(st_covariance, zxv_undefined()),
-             "(x: any, y: any) => number");
-  zxv_export("correlation", zxv_bind(st_correlation, zxv_undefined()),
-             "(x: any, y: any) => number");
-  zxv_export("linear_regression", zxv_bind(st_linear_regression, zxv_undefined()),
-             "(x: any, y: any) => any");
+  zxv_export("NormalDist", dist);
+  zxv_export("median_grouped", zxv_bind(st_median_grouped, zx_null()));
+  zxv_export("kde", zxv_bind(st_kde, zx_bool(0)));
+  zxv_export("kde_random", zxv_bind(st_kde, zx_bool(1)));
+  zxv_export("mean", zxv_bind(st_mean, zxv_undefined()));
+  zxv_export("fmean", zxv_bind(st_weighted, zx_bool(0)));
+  zxv_export("geometric_mean", zxv_bind(st_geometric_mean, zxv_undefined()));
+  zxv_export("harmonic_mean", zxv_bind(st_weighted, zx_bool(1)));
+  zxv_export("median", zxv_bind(st_median, zxv_undefined()));
+  zxv_export("median_low", zxv_bind(st_median_low, zxv_undefined()));
+  zxv_export("median_high", zxv_bind(st_median_high, zxv_undefined()));
+  zxv_export("mode", zxv_bind(st_mode, zxv_undefined()));
+  zxv_export("multimode", zxv_bind(st_multimode, zxv_undefined()));
+  zxv_export("pvariance", zxv_bind(st_pvariance, zxv_undefined()));
+  zxv_export("pstdev", zxv_bind(st_pstdev, zxv_undefined()));
+  zxv_export("variance", zxv_bind(st_variance, zxv_undefined()));
+  zxv_export("stdev", zxv_bind(st_stdev, zxv_undefined()));
+  zxv_export("quantiles", zxv_bind(st_quantiles, zxv_undefined()));
+  zxv_export("covariance", zxv_bind(st_covariance, zxv_undefined()));
+  zxv_export("correlation", zxv_bind(st_correlation, zxv_undefined()));
+  zxv_export("linear_regression", zxv_bind(st_linear_regression, zxv_undefined()));
 }
