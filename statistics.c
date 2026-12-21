@@ -471,11 +471,11 @@ static Value normal_method(Value ctx, Value args) {
     Value draw = zx_null(), out = zx_array();
     if (samples) {
       Value seed = py_arg(args, argc, 1, kw, "seed", zx_null());
-      draw =
-          py_absent(seed)
-              ? zxv_import("ziran/python-random/random.c", "random")
-              : zx_get(zx_call(zxv_import("ziran/python-random/random.c", "Random"), seed),
-                       "random");
+      draw = py_absent(seed)
+                 ? zxv_import("ziran/python-random/random.c", "random")
+                 : zx_get(zx_call(zxv_import("ziran/python-random/random.c", "Random"),
+                                  seed),
+                          "random");
     }
     for (int i = samples ? 0 : 1; i < n; i++) {
       double p = samples ? zx_number(zx_call(draw)) : (double)i / n;
