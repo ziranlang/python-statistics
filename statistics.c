@@ -1,6 +1,6 @@
 #include "../statistics/density.h"
 #include "../statistics/moments.h"
-#include "../python/py_common.h"
+#include "../python/py_equal.h"
 #include <zx.h>
 
 static double *read_doubles(zx_value iterable, size_t *out_n) {
@@ -101,14 +101,9 @@ static zx_value st_multimode(zx_value ctx, zx_value args) {
   size_t ulen = 0, best = 0;
   for (size_t i = 0; i < n; i++) {
     zx_value v = zxv_get(arr, zxv_number((double)i));
-    size_t idx = ulen;
-    for (size_t j = 0; j < ulen; j++) {
-      if (zxv_equal(zxv_get(uniq, zxv_number((double)j)), v)) {
-        idx = j;
-        break;
-      }
-    }
-    if (idx == ulen) {
+    int found = py_index(uniq, v, 0, (int)ulen);
+    size_t idx = found < 0 ? ulen : (size_t)found;
+    if (found < 0) {
       zxv_set(uniq, zxv_number((double)ulen), v);
       ulen++;
     }
