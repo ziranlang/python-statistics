@@ -39,7 +39,7 @@ export declare function kde(...args: any[]): any;
 
 export declare function median_grouped(...args: any[]): any;
 
-export const NormalDist: any;
-export const StatisticsError: any;
+export declare const NormalDist: any;
+export declare const StatisticsError: any;
 
 export declare function _python_numeric(...args: any[]): any;
