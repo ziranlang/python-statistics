@@ -1,22 +1,59 @@
 #include "../statistics/density.h"
-#include "../statistics/moments.h"
+#include "../statistics/exact.h"
 #include "../python/py_equal.h"
 #include <zx.h>
 
-static double *read_doubles(zx_value iterable, size_t *out_n) {
+static Value error_type(void);
+
+static Value make_error(Value unused, Value args) {
+  (void)unused;
+  Value values = py_tuple_from_array(py_to_array(args));
+  return zx_props("$type", error_type(), "kind", "StatisticsError", "args", values,
+                  "message", zx_length(values) ? zx_get(values, 0) : zx(""));
+}
+
+static Value error_type(void) {
+  static Value type;
+  if (!zx_equal(zxv_typeof(type), "function")) {
+    type = zxv_bind(make_error, zx_undefined());
+    zx_set(type, "kind", "StatisticsError");
+    zx_set(type, "__name__", "StatisticsError");
+    zx_set(type, "__module__", "statistics");
+    zx_set(type, "__base__",
+           zx_get(zxv_import("ziran/python/exceptions.c", "types"), "ValueError"));
+  }
+  return type;
+}
+
+static void fail(const char *message) {
+  zxv_throw(make_error(zx_undefined(), zx_list(message)));
+}
+
+static double *read_doubles(zx_value iterable, size_t *out_n, const char *empty) {
   /* The C buffer below is already an independent copy. Reading a Python
    * list directly avoids allocating and entering a redundant array snapshot. */
   zx_value arr = zxv_is_array(iterable) ? iterable : py_to_array(iterable);
   size_t n = (size_t)zxv_length(arr);
   if (n == 0) {
-    py_throw("StatisticsError", "statistics requires at least one data point");
+    fail(empty);
   }
   double *buf = (double *)malloc(n * sizeof(double));
   for (size_t i = 0; i < n; i++) {
-    buf[i] = zxv_as_number(zxv_get(arr, zxv_number((double)i)));
+    zx_value item = zxv_get(arr, zxv_number((double)i));
+    if (!py_is_real(item)) {
+      free(buf);
+      py_throw_val("TypeError", zx_join("can't convert type '", py_type_name(item),
+                                        "' to numerator/denominator"));
+    }
+    buf[i] = zxv_as_number(item);
   }
   *out_n = n;
   return buf;
+}
+
+/* A float as Python writes it. */
+static Value number_text(Value number) {
+  return zx_call(zxv_import("ziran/python/floats.c", "repr"), zx_number(number));
 }
 
 static int cmp_double(const void *a, const void *b) {
@@ -24,69 +61,125 @@ static int cmp_double(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
+/* Fractions and decimals bring their own arithmetic. */
+static int has_own_numbers(Value data) {
+  Value first = zx_get(data, 0);
+  return zx_length(data) && !py_is_real(first) &&
+         zx_equal(zxv_typeof(first), "object") &&
+         !py_absent(zx_get(first, "__add__")) &&
+         !py_absent(zx_get(first, "__truediv__"));
+}
+
+static Value own_mean(Value data) {
+  Value sum = zx_get(data, 0);
+  for (int i = 1; i < zx_length(data); i++) {
+    sum = zx_method(sum, "__add__", zx_get(data, i));
+  }
+  return zx_method(sum, "__truediv__", zx_length(data));
+}
+
 static zx_value st_mean(zx_value ctx, zx_value args) {
-  (void)ctx;
   size_t n = 0;
-  zx_value data = py_to_array(zxv_get(args, zxv_number(0)));
-  double *xs = read_doubles(data, &n);
+  Value kw;
+  size_t argc = py_split_args(args, &kw);
+  zx_value data = py_to_array(py_require_arg(args, argc, 0, kw, "data"));
+  if (has_own_numbers(data)) {
+    return own_mean(data);
+  }
+  double *xs = read_doubles(data, &n, "mean requires at least one data point");
   int floating = 0;
   for (size_t i = 0; i < n; i++) {
     floating |= py_is_float(zxv_get(data, zxv_number((double)i)));
   }
-  double mean = ziran_mean(xs, n);
+  double mean = ziran_exact_mean(xs, n).high;
   free(xs);
   return floating || !isfinite(mean) || floor(mean) != mean ? py_float(ctx, mean)
                                                             : zxv_number(mean);
 }
 
 static zx_value st_geometric_mean(zx_value ctx, zx_value args) {
-  (void)ctx;
   size_t n = 0;
-  double *xs = read_doubles(zxv_get(args, zxv_number(0)), &n);
-  double s = 0.0;
+  double *xs =
+      read_doubles(zxv_get(args, zxv_number(0)), &n, "Must have a non-empty dataset");
+  int zero = 0, negative = 0;
   for (size_t i = 0; i < n; i++) {
-    if (xs[i] <= 0.0) {
-      free(xs);
-      py_throw("StatisticsError", "geometric mean requires a non-empty dataset "
-                                  "containing positive numbers");
-    }
-    s += log(xs[i]);
+    zero |= xs[i] == 0;
+    negative |= xs[i] < 0;
+    xs[i] = xs[i] > 0 ? log(xs[i]) : xs[i];
   }
+  double total = ziran_exact_sum(xs, n).high;
   free(xs);
-  return py_float(ctx, exp(s / (double)n));
+  if (negative) {
+    fail("No negative inputs allowed");
+  }
+  return py_float(ctx, zero ? 0 : exp(total / (double)n));
 }
 
-static zx_value st_median_kind(zx_value args, int kind) {
-  size_t n = 0;
-  double *xs = read_doubles(zxv_get(args, zxv_number(0)), &n);
-  qsort(xs, n, sizeof(double), cmp_double);
-  double res;
-  if (n % 2 == 1) {
-    res = xs[n / 2];
-  } else if (kind < 0) {
-    res = xs[n / 2 - 1];
-  } else if (kind > 0) {
-    res = xs[n / 2];
-  } else {
-    res = 0.5 * (xs[n / 2 - 1] + xs[n / 2]);
+typedef struct {
+  double value;
+  size_t at;
+} Sample;
+
+static int compare_samples(const void *a, const void *b) {
+  const Sample *x = a, *y = b;
+  return x->value != y->value ? (x->value > y->value) - (x->value < y->value)
+                              : (x->at > y->at) - (x->at < y->at);
+}
+
+static Value own_median(Value data, int kind) {
+  Value order = zx_array();
+  for (int i = 0; i < zx_length(data); i++) {
+    int at = i;
+    while (at > 0 &&
+           py_truth(zx_method(zx_get(data, i), "__lt__", zx_get(order, at - 1)))) {
+      zx_set(order, at, zx_get(order, at - 1));
+      at--;
+    }
+    zx_set(order, at, zx_get(data, i));
+  }
+  int n = (int)zx_length(order);
+  Value low = zx_get(order, (n - 1) / 2), high = zx_get(order, n / 2);
+  return n % 2 || kind < 0 ? low
+         : kind > 0        ? high
+                    : zx_method(zx_method(low, "__add__", high), "__truediv__", 2);
+}
+
+/* The middle of the data keeps its own type. Between two values it is a float. */
+static Value st_median_kind(Value ctx, Value args, int kind) {
+  Value kw, data;
+  size_t argc = py_split_args(args, &kw), n = 0;
+  data = py_to_array(py_require_arg(args, argc, 0, kw, "data"));
+  if (!zx_length(data)) {
+    fail("no median for empty data");
+  }
+  if (has_own_numbers(data)) {
+    return own_median(data, kind);
+  }
+  double *xs = read_doubles(data, &n, "");
+  Sample *samples = malloc(n * sizeof *samples);
+  for (size_t i = 0; i < n; i++) {
+    samples[i] = (Sample){xs[i], i};
   }
   free(xs);
-  return zxv_number(res);
+  qsort(samples, n, sizeof *samples, compare_samples);
+  Sample low = samples[(n - 1) / 2], high = samples[n / 2];
+  free(samples);
+  if (n % 2 || kind) {
+    return zx_get(data, kind > 0 ? high.at : low.at);
+  }
+  return py_float(ctx, (low.value + high.value) / 2);
 }
 
 static zx_value st_median(zx_value ctx, zx_value args) {
-  (void)ctx;
-  return st_median_kind(args, 0);
+  return st_median_kind(ctx, args, 0);
 }
 
 static zx_value st_median_low(zx_value ctx, zx_value args) {
-  (void)ctx;
-  return st_median_kind(args, -1);
+  return st_median_kind(ctx, args, -1);
 }
 
 static zx_value st_median_high(zx_value ctx, zx_value args) {
-  (void)ctx;
-  return st_median_kind(args, 1);
+  return st_median_kind(ctx, args, 1);
 }
 
 static zx_value st_multimode(zx_value ctx, zx_value args) {
@@ -126,7 +219,7 @@ static zx_value st_multimode(zx_value ctx, zx_value args) {
 static zx_value st_mode(zx_value ctx, zx_value args) {
   zx_value modes = st_multimode(ctx, args);
   if (zxv_length(modes) == 0) {
-    py_throw("StatisticsError", "no mode for empty data");
+    fail("no mode for empty data");
   }
   return zxv_get(modes, zxv_number(0));
 }
@@ -136,21 +229,33 @@ static zx_value st_var_impl(zx_value ctx, zx_value args, int ddof, int do_sqrt) 
   size_t argc = py_split_args(args, &kw);
   size_t n = 0;
   zx_value data = py_to_array(py_require_arg(args, argc, 0, kw, "data"));
-  double *xs = read_doubles(data, &n);
-  int floating = do_sqrt;
+  zx_value cval = py_arg(args, argc, 1, kw, ddof ? "xbar" : "mu", zxv_null());
+  if ((size_t)zx_length(data) <= (size_t)ddof) {
+    fail(ddof      ? do_sqrt ? "stdev requires at least two data points"
+                             : "variance requires at least two data points"
+         : do_sqrt ? "pstdev requires at least one data point"
+                   : "pvariance requires at least one data point");
+  }
+  if (has_own_numbers(data) && !do_sqrt) {
+    Value mean = py_absent(cval) ? own_mean(data) : cval, sum = zx_null();
+    for (int i = 0; i < zx_length(data); i++) {
+      Value away = zx_method(zx_get(data, i), "__sub__", mean),
+            square = zx_method(away, "__mul__", away);
+      sum = i ? zx_method(sum, "__add__", square) : square;
+    }
+    return zx_method(sum, "__truediv__", zx_length(data) - ddof);
+  }
+  double *xs = read_doubles(data, &n, "");
+  int floating = do_sqrt || (!py_absent(cval) && py_is_float(cval));
   for (size_t i = 0; i < n; i++) {
     floating |= py_is_float(zxv_get(data, zxv_number((double)i)));
   }
-  if (n <= (size_t)ddof) {
-    free(xs);
-    py_throw("StatisticsError", "variance requires more data points");
-  }
-  zx_value cval = py_arg(args, argc, 1, kw, ddof ? "xbar" : "mu", zxv_null());
-  int has_c = !py_absent(cval);
-  double mean = has_c ? zxv_as_number(cval) : ziran_mean(xs, n);
-  double v = ziran_centered_product(xs, xs, n, mean, mean) / (n - ddof);
+  ZiranPair mean =
+      py_absent(cval) ? ziran_exact_mean(xs, n) : (ZiranPair){zxv_as_number(cval), 0};
+  ZiranPair spread =
+      ziran_pair_divide(ziran_exact_product(xs, xs, n, mean, mean), (double)(n - ddof));
   free(xs);
-  double result = do_sqrt ? sqrt(v) : v;
+  double result = do_sqrt ? ziran_pair_sqrt(spread) : spread.high;
   return floating || !isfinite(result) || floor(result) != result
              ? py_float(ctx, result)
              : zxv_number(result);
@@ -177,15 +282,15 @@ static zx_value st_stdev(zx_value ctx, zx_value args) {
 }
 
 static zx_value st_quantiles(zx_value ctx, zx_value args) {
-  (void)ctx;
   zx_value kw;
   size_t argc = py_split_args(args, &kw);
   size_t len = 0;
-  double *xs = read_doubles(py_require_arg(args, argc, 0, kw, "data"), &len);
+  Value data = py_to_array(py_require_arg(args, argc, 0, kw, "data"));
+  double *xs = read_doubles(data, &len, "must have at least one data point");
   int q = (int)zxv_as_number(py_arg(args, argc, 1, kw, "n", zxv_number(4)));
   if (q < 1) {
     free(xs);
-    py_throw("StatisticsError", "n must be at least 1");
+    fail("n must be at least 1");
   }
   qsort(xs, len, sizeof(double), cmp_double);
   Value method = py_arg(args, argc, 2, kw, "method", zx("exclusive"));
@@ -197,6 +302,10 @@ static zx_value st_quantiles(zx_value ctx, zx_value args) {
   Value out = zx_array();
   for (int i = 1; i < q; i++) {
     double result = xs[0];
+    if (len == 1) {
+      zx_set(out, i - 1, zx_get(data, 0));
+      continue;
+    }
     if (len > 1) {
       // Exclusive cuts extrapolate beyond the sample. Clamp the interval,
       // keeping the signed interpolation fraction even outside [0, 1].
@@ -207,86 +316,91 @@ static zx_value st_quantiles(zx_value ctx, zx_value args) {
                                                     : (size_t)position;
       result = xs[left] + (xs[left + 1] - xs[left]) * (position - left);
     }
-    zx_set(out, i - 1, result);
+    zx_set(out, i - 1, py_float(ctx, result));
   }
   free(xs);
   return out;
 }
 
-static zx_value st_covariance(zx_value ctx, zx_value args) {
-  (void)ctx;
+/* The deviations of two samples from their means, multiplied and summed. */
+typedef struct {
+  double mx, my, xy, xx, yy;
+  size_t n;
+} Relation;
+
+static Relation relate(Value x, Value y, const char *name, int through_origin) {
   size_t nx = 0, ny = 0;
-  double *xs = read_doubles(zxv_get(args, zxv_number(0)), &nx);
-  double *ys = read_doubles(zxv_get(args, zxv_number(1)), &ny);
+  double *xs = read_doubles(x, &nx, ""), *ys = read_doubles(y, &ny, "");
   if (nx != ny || nx < 2) {
     free(xs);
     free(ys);
-    py_throw("StatisticsError",
-             "covariance requires two equal-length inputs with >= 2 elements");
+    char text[128];
+    snprintf(text, sizeof text,
+             nx != ny ? "%s requires that both inputs have same number of data points"
+                      : "%s requires at least two data points",
+             name);
+    fail(text);
   }
-  double mx = ziran_mean(xs, nx), my = ziran_mean(ys, ny);
-  double sxy = ziran_centered_product(xs, ys, nx, mx, my);
+  ZiranPair none = {0, 0};
+  Relation r = {0, 0, 0, 0, 0, nx};
+  if (!through_origin) {
+    r.mx = ziran_exact_sum(xs, nx).high / (double)nx;
+    r.my = ziran_exact_sum(ys, nx).high / (double)nx;
+    for (size_t i = 0; i < nx; i++) {
+      xs[i] -= r.mx;
+      ys[i] -= r.my;
+    }
+  }
+  r.xy = ziran_exact_product(xs, ys, nx, none, none).high;
+  r.xx = ziran_exact_product(xs, xs, nx, none, none).high;
+  r.yy = ziran_exact_product(ys, ys, nx, none, none).high;
   free(xs);
   free(ys);
-  return py_float(ctx, sxy / (double)(nx - 1));
+  return r;
+}
+
+static zx_value st_covariance(zx_value ctx, zx_value args) {
+  Relation r = relate(zx_get(args, 0), zx_get(args, 1), "covariance", 0);
+  return py_float(ctx, r.xy / (double)(r.n - 1));
 }
 
 static zx_value st_correlation(zx_value ctx, zx_value args) {
-  (void)ctx;
-  size_t nx = 0, ny = 0;
-  double *xs = read_doubles(zxv_get(args, zxv_number(0)), &nx);
-  double *ys = read_doubles(zxv_get(args, zxv_number(1)), &ny);
-  if (nx != ny || nx < 2) {
-    free(xs);
-    free(ys);
-    py_throw("StatisticsError",
-             "correlation requires two equal-length inputs with >= 2 elements");
+  Relation r = relate(zx_get(args, 0), zx_get(args, 1), "correlation", 0);
+  if (r.xx == 0.0 || r.yy == 0.0) {
+    fail("at least one of the inputs is constant");
   }
-  double mx = ziran_mean(xs, nx), my = ziran_mean(ys, ny);
-  double sxy = ziran_centered_product(xs, ys, nx, mx, my);
-  double sxx = ziran_centered_product(xs, xs, nx, mx, mx);
-  double syy = ziran_centered_product(ys, ys, ny, my, my);
-  free(xs);
-  free(ys);
-  if (sxx == 0.0 || syy == 0.0) {
-    py_throw("StatisticsError", "at least one of the inputs is constant");
-  }
-  return py_float(ctx, sxy / sqrt(sxx * syy));
+  return py_float(ctx, r.xy / sqrt(r.xx * r.yy));
+}
+
+static Value regression_text(Value self, Value args) {
+  (void)args;
+  return zx_join("LinearRegression(slope=", number_text(zx_get(self, 0)),
+                 ", intercept=", number_text(zx_get(self, 1)), ")");
 }
 
 static zx_value st_linear_regression(zx_value ctx, zx_value args) {
-  (void)ctx;
-  size_t nx = 0, ny = 0;
-  double *xs = read_doubles(zxv_get(args, zxv_number(0)), &nx);
-  double *ys = read_doubles(zxv_get(args, zxv_number(1)), &ny);
-  if (nx != ny || nx < 2) {
-    free(xs);
-    free(ys);
-    py_throw("StatisticsError",
-             "linear_regression requires equal-length inputs with >= 2 elements");
+  Value kw;
+  size_t argc = py_split_args(args, &kw);
+  int through_origin = zx_truth(py_arg(args, argc, 2, kw, "proportional", zx_bool(0)));
+  Relation r = relate(py_require_arg(args, argc, 0, kw, "x"),
+                      py_require_arg(args, argc, 1, kw, "y"), "linear regression",
+                      through_origin);
+  if (r.xx == 0.0) {
+    fail("x is constant");
   }
-  double mx = ziran_mean(xs, nx), my = ziran_mean(ys, ny);
-  double sxy = ziran_centered_product(xs, ys, nx, mx, my);
-  double sxx = ziran_centered_product(xs, xs, nx, mx, mx);
-  free(xs);
-  free(ys);
-  if (sxx == 0.0) {
-    py_throw("StatisticsError", "x is constant");
+  Value slope = py_float(ctx, r.xy / r.xx),
+        intercept = py_float(ctx, through_origin ? 0 : r.my - r.xy / r.xx * r.mx);
+  if (py_absent(py_numeric_factory(ctx))) {
+    Value record = zx_props("slope", slope, "intercept", intercept);
+    zx_set(record, 0, slope);
+    zx_set(record, 1, intercept);
+    return record;
   }
-  double slope = sxy / sxx;
-  double intercept = my - slope * mx;
-  zx_value tup =
-      zxv_record("slope", zxv_number(slope), "intercept", zxv_number(intercept));
-  zxv_set(tup, zxv_number(0), zxv_number(slope));
-  zxv_set(tup, zxv_number(1), zxv_number(intercept));
-  return tup;
-}
-
-static Value statistics_error(Value type, Value args) {
-  Value values = py_tuple_from_array(py_to_array(args));
-  return zx_props("kind", "StatisticsError", "args", values, "message",
-                  zx_length(values) ? zx_get(values, 0) : zx(""), "$type",
-                  zx_get(type, "cls"));
+  Value fit = py_tuple_from_array(zx_list(slope, intercept));
+  zx_set(fit, "slope", slope);
+  zx_set(fit, "intercept", intercept);
+  zx_set(fit, "__repr__", zxv_bind(regression_text, fit));
+  return fit;
 }
 
 static Value st_median_grouped(Value ctx, Value args) {
@@ -294,7 +408,8 @@ static Value st_median_grouped(Value ctx, Value args) {
   Value kw;
   size_t argc = py_split_args(args, &kw), n = 0;
   double interval = zx_number(py_arg(args, argc, 1, kw, "interval", zx(1)));
-  double *xs = read_doubles(py_require_arg(args, argc, 0, kw, "data"), &n);
+  double *xs = read_doubles(py_require_arg(args, argc, 0, kw, "data"), &n,
+                            "no median for empty data");
   qsort(xs, n, sizeof(double), cmp_double);
   size_t first = n / 2, last = first + 1;
   double middle = xs[first];
@@ -317,12 +432,13 @@ static Value st_weighted(Value ctx, Value args) {
   Value weights = py_arg(args, argc, 1, kw, "weights", zx_null());
   int n = (int)zx_length(data);
   if (!n) {
-    py_throw("StatisticsError", "mean requires at least one data point");
+    fail(zx_truth(harmonic) ? "harmonic_mean requires at least one data point"
+                            : "fmean requires at least one data point");
   }
   if (!py_absent(weights)) {
     weights = py_to_array(weights);
     if (zx_length(weights) != n) {
-      py_throw("StatisticsError", "data and weights must be the same length");
+      fail("data and weights must be the same length");
     }
   }
   double total = 0, sum = 0, correction = 0;
@@ -331,13 +447,13 @@ static Value st_weighted(Value ctx, Value args) {
     double x = zx_number(zx_get(data, i));
     if (zx_truth(harmonic)) {
       if (x < 0 || w < 0) {
-        py_throw("StatisticsError", "harmonic mean does not support negative values");
+        fail("harmonic mean does not support negative values");
       }
       if (w == 0) {
         continue;
       }
       if (x == 0) {
-        return zx(0);
+        return zxv_get(data, zxv_number(i));
       }
       x = 1 / x;
     }
@@ -348,7 +464,7 @@ static Value st_weighted(Value ctx, Value args) {
     sum = next;
   }
   if (total == 0) {
-    py_throw("StatisticsError", "sum of weights must be non-zero");
+    fail("sum of weights must be non-zero");
   }
   sum += correction;
   return py_float(ctx, zx_truth(harmonic) ? total / sum : sum / total);
@@ -382,13 +498,13 @@ static int read_kernel(Value name) {
   if (zx_equal(name, "cosine")) {
     return ZIRAN_KERNEL_COSINE;
   }
-  py_throw("StatisticsError", "unknown kernel name");
+  fail("unknown kernel name");
   return -1;
 }
 
 static double kernel_inverse(int kind, double p) {
   if (!(p > 0 && p < 1)) {
-    py_throw("StatisticsError", "p must be in the range 0.0 < p < 1.0");
+    fail("p must be in the range 0.0 < p < 1.0");
   }
   return ziran_kernel_quantile(kind, p);
 }
@@ -404,7 +520,7 @@ static Value kde_eval(Value ctx, Value args) {
   }
   int n = (int)zx_length(data);
   if (!n) {
-    py_throw("StatisticsError", "empty data sequence");
+    fail("empty data sequence");
   }
   double x = zx_number(zx_get(args, 0)), sum = 0;
   for (int i = 0; i < n; i++) {
@@ -420,13 +536,13 @@ static Value st_kde(Value context, Value args) {
   Value data = py_require_arg(args, argc, 0, kw, "data");
   double h = zx_number(py_require_arg(args, argc, 1, kw, "h"));
   if (!zx_length(data)) {
-    py_throw("StatisticsError", "empty data sequence");
+    fail("empty data sequence");
   }
   if (!py_is_real(zx_get(data, 0))) {
     py_throw("TypeError", "data sequence must contain ints or floats");
   }
   if (h <= 0) {
-    py_throw("StatisticsError", "bandwidth must be positive");
+    fail("bandwidth must be positive");
   }
   int kind = read_kernel(py_arg(args, argc, 2, kw, "kernel", zx("normal")));
   Value ctx = zx_props("data", data, "kernel", kind, "bandwidth", h, "$float",
@@ -447,17 +563,21 @@ static double normal_overlap(double m, double s, Value other) {
   }
   double u = zx_number(zx_get(other, "mean")), v = zx_number(zx_get(other, "stdev"));
   if (v == 0 || s == 0) {
-    py_throw("StatisticsError", "overlap requires nonzero standard deviations");
+    fail("overlap requires nonzero standard deviations");
   }
   return ziran_normal_overlap(m, s, u, v);
 }
 
+static Value make_normal(Value ctx, double mu, double sigma);
+
+/* CTX holds the distribution, the method and the type of its floats. */
 static Value normal_method(Value ctx, Value args) {
-  Value self = zx_get(ctx, 0), method = zx_get(ctx, 1), kw;
+  Value self = zx_get(ctx, 0), method = zx_get(ctx, 1), real = zx_get(ctx, 2), kw;
   size_t argc = py_split_args(args, &kw);
   double mu = zx_number(zx_get(self, "mean")), sigma = zx_number(zx_get(self, "stdev"));
   if (zx_equal(method, "overlap")) {
-    return zx(normal_overlap(mu, sigma, py_require_arg(args, argc, 0, kw, "other")));
+    return py_float(
+        real, normal_overlap(mu, sigma, py_require_arg(args, argc, 0, kw, "other")));
   }
   if (zx_equal(method, "samples") || zx_equal(method, "quantiles")) {
     int samples = zx_equal(method, "samples");
@@ -474,51 +594,138 @@ static Value normal_method(Value ctx, Value args) {
     }
     for (int i = samples ? 0 : 1; i < n; i++) {
       double p = samples ? zx_number(zx_call(draw)) : (double)i / n;
-      zx_set(out, zx_length(out),
-             mu + sigma * kernel_inverse(ZIRAN_KERNEL_GAUSSIAN, p));
+      zxv_append(out,
+                 py_float(real, mu + sigma * kernel_inverse(ZIRAN_KERNEL_GAUSSIAN, p)));
     }
     return out;
   }
   if (zx_equal(method, "inv_cdf")) {
-    return zx(
+    return py_float(
+        real,
         mu + sigma * kernel_inverse(ZIRAN_KERNEL_GAUSSIAN,
                                     zx_number(py_require_arg(args, argc, 0, kw, "p"))));
   }
   if (sigma == 0) {
-    py_throw("StatisticsError", "standard deviation must be non-zero");
+    int score = zx_equal(method, "zscore"), cdf = zx_equal(method, "cdf");
+    fail(score ? "zscore() not defined when sigma is zero"
+         : cdf ? "cdf() not defined when sigma is zero"
+               : "pdf() not defined when sigma is zero");
   }
   double z = (zx_number(py_require_arg(args, argc, 0, kw, "x")) - mu) / sigma;
   if (zx_equal(method, "zscore")) {
-    return zx(z);
+    return py_float(real, z);
   }
   int cdf = zx_equal(method, "cdf");
-  return zx(ziran_kernel_value(ZIRAN_KERNEL_GAUSSIAN, z, cdf) / (cdf ? 1 : sigma));
+  return py_float(real, ziran_kernel_value(ZIRAN_KERNEL_GAUSSIAN, z, cdf) /
+                            (cdf ? 1 : sigma));
 }
 
-static Value normal_ctor(Value from_samples, Value args) {
-  Value kw;
-  size_t argc = py_split_args(args, &kw);
-  double mu, sigma;
-  if (zx_truth(from_samples)) {
-    Value data = zx_list(py_to_array(py_require_arg(args, argc, 0, kw, "data")));
-    mu = zx_number(st_mean(zx_null(), data));
-    sigma = zx_number(st_stdev(zx_null(), data));
-  } else {
-    mu = zx_number(py_arg(args, argc, 0, kw, "mu", zx(0)));
-    sigma = zx_number(py_arg(args, argc, 1, kw, "sigma", zx(1)));
+static Value normal_text(Value self, Value args) {
+  (void)args;
+  return zx_join("NormalDist(mu=", number_text(zx_get(self, "mean")),
+                 ", sigma=", number_text(zx_get(self, "stdev")), ")");
+}
+
+static int is_normal(Value value) {
+  return !py_absent(value) && zx_truth(zx_get(value, "$normal"));
+}
+
+static Value normal_eq(Value self, Value args) {
+  Value other = zx_get(args, 0);
+  return zx_bool(is_normal(other) &&
+                 zx_number(zx_get(self, "mean")) == zx_number(zx_get(other, "mean")) &&
+                 zx_number(zx_get(self, "stdev")) == zx_number(zx_get(other, "stdev")));
+}
+
+/* Adding or scaling by a number moves or widens the curve. Two independent
+ * distributions add their variances. */
+static Value normal_operator(Value ctx, Value args) {
+  Value self = zx_get(ctx, 0), op = zx_get(ctx, 1), real = zx_get(ctx, 2),
+        other = zx_get(args, 0);
+  double mu = zx_number(zx_get(self, "mean")), sigma = zx_number(zx_get(self, "stdev"));
+  int swapped = zx_equal(op, "__rsub__"), minus = swapped || zx_equal(op, "__sub__");
+  if (zx_equal(op, "__neg__")) {
+    return make_normal(real, -mu, sigma);
   }
+  if (zx_equal(op, "__pos__")) {
+    return make_normal(real, mu, sigma);
+  }
+  int scale = zx_equal(op, "__mul__") || zx_equal(op, "__rmul__"),
+      divide = zx_equal(op, "__truediv__");
+  if (is_normal(other) && !scale && !divide) {
+    double nu = zx_number(zx_get(other, "mean"));
+    return make_normal(real, minus ? mu - nu : mu + nu,
+                       hypot(sigma, zx_number(zx_get(other, "stdev"))));
+  }
+  if (!py_is_real(other)) {
+    py_throw("TypeError", "unsupported operand type(s) for NormalDist");
+  }
+  double by = zx_number(other);
+  if (divide && by == 0) {
+    py_throw("ZeroDivisionError", "float division by zero");
+  }
+  return scale     ? make_normal(real, mu * by, sigma * fabs(by))
+         : divide  ? make_normal(real, mu / by, sigma / fabs(by))
+         : swapped ? make_normal(real, -(mu - by), sigma)
+                   : make_normal(real, minus ? mu - by : mu + by, sigma);
+}
+
+static Value normal_ctor(Value ctx, Value args);
+
+static Value normal_type(Value real) {
+  static Value plain, python;
+  Value *type = py_absent(py_numeric_factory(real)) ? &plain : &python;
+  if (!zx_equal(zxv_typeof(*type), "function")) {
+    *type = zxv_bind(normal_ctor, zx_list(real, 0));
+    zx_set(*type, "from_samples", zxv_bind(normal_ctor, zx_list(real, 1)));
+    zx_set(*type, "__name__", "NormalDist");
+    zx_set(*type, "__module__", "statistics");
+  }
+  return *type;
+}
+
+static Value make_normal(Value real, double mu, double sigma) {
   if (sigma < 0) {
-    py_throw("StatisticsError", "sigma must be non-negative");
+    fail("sigma must be non-negative");
   }
-  Value self = zx_props("mean", mu, "median", mu, "mode", mu, "stdev", sigma,
-                        "variance", sigma * sigma);
-  zx_set(self, "from_samples", zxv_bind(normal_ctor, zx_bool(1)));
-  const char *methods[] = {"pdf",     "cdf",       "zscore", "inv_cdf",
-                           "samples", "quantiles", "overlap"};
-  for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
-    zx_set(self, methods[i], zxv_bind(normal_method, zx_list(self, methods[i])));
+  Value center = py_float(real, mu), type = normal_type(real);
+  Value self =
+      zx_props("mean", center, "median", center, "mode", center, "stdev",
+               py_float(real, sigma), "variance", py_float(real, sigma * sigma));
+  zx_set(self, "from_samples", zx_get(type, "from_samples"));
+  static const char *const methods[] = {"pdf",     "cdf",       "zscore", "inv_cdf",
+                                        "samples", "quantiles", "overlap"};
+  for (size_t i = 0; i < sizeof methods / sizeof *methods; i++) {
+    zx_set(self, methods[i], zxv_bind(normal_method, zx_list(self, methods[i], real)));
   }
+  if (py_absent(py_numeric_factory(real))) {
+    return self;
+  }
+  static const char *const operators[] = {"__add__",     "__radd__", "__sub__",
+                                          "__rsub__",    "__mul__",  "__rmul__",
+                                          "__truediv__", "__neg__",  "__pos__"};
+  for (size_t i = 0; i < sizeof operators / sizeof *operators; i++) {
+    zx_set(self, operators[i],
+           zxv_bind(normal_operator, zx_list(self, operators[i], real)));
+  }
+  zx_set(self, "$type", type);
+  zx_set(self, "$normal", zx_bool(1));
+  zx_set(self, "__eq__", zxv_bind(normal_eq, self));
+  zx_set(self, "__repr__", zxv_bind(normal_text, self));
   return self;
+}
+
+/* CTX holds the type of the floats and whether the arguments are samples. */
+static Value normal_ctor(Value ctx, Value args) {
+  Value kw, real = zx_get(ctx, 0);
+  size_t argc = py_split_args(args, &kw);
+  if (zx_truth(zx_get(ctx, 1))) {
+    Value data = zx_list(py_to_array(py_require_arg(args, argc, 0, kw, "data")));
+    return make_normal(real, zx_number(st_mean(zx_null(), data)),
+                       zx_number(st_stdev(zx_null(), data)));
+  }
+  return make_normal(real, zx_number(py_arg(args, argc, 0, kw, "mu", zx(0))),
+                     zx_number(py_arg(args, argc, 1, kw, "sigma", zx(1))));
 }
 
 static Value python_numeric(Value unused, Value args) {
@@ -526,6 +733,12 @@ static Value python_numeric(Value unused, Value args) {
   Value factory = zx_get(args, 0), ctx = py_numeric_context(factory, zx_undefined());
   Value result = zx_object();
   zx_set(result, "mean", zxv_bind(st_mean, ctx));
+  zx_set(result, "median", zxv_bind(st_median, ctx));
+  zx_set(result, "median_low", zxv_bind(st_median_low, ctx));
+  zx_set(result, "median_high", zxv_bind(st_median_high, ctx));
+  zx_set(result, "quantiles", zxv_bind(st_quantiles, ctx));
+  zx_set(result, "linear_regression", zxv_bind(st_linear_regression, ctx));
+  zx_set(result, "NormalDist", normal_type(ctx));
   zx_set(result, "geometric_mean", zxv_bind(st_geometric_mean, ctx));
   zx_set(result, "pvariance", zxv_bind(st_pvariance, ctx));
   zx_set(result, "pstdev", zxv_bind(st_pstdev, ctx));
@@ -546,16 +759,8 @@ static Value python_numeric(Value unused, Value args) {
 
 static void zx_module_init(void) {
   zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()));
-  Value type = zx_object(), error = zxv_bind(statistics_error, type);
-  zx_set(type, "cls", error);
-  zx_set(error, "kind", "StatisticsError");
-  zx_set(error, "__name__", "StatisticsError");
-  zx_set(error, "__base__",
-         zx_get(zxv_import("ziran/python/exceptions.c", "types"), "ValueError"));
-  zxv_export("StatisticsError", error);
-  Value dist = zxv_bind(normal_ctor, zx_bool(0));
-  zx_set(dist, "from_samples", zxv_bind(normal_ctor, zx_bool(1)));
-  zxv_export("NormalDist", dist);
+  zxv_export("StatisticsError", error_type());
+  zxv_export("NormalDist", normal_type(zx_null()));
   zxv_export("median_grouped", zxv_bind(st_median_grouped, zx_null()));
   zxv_export("kde", zxv_bind(st_kde, zx_bool(0)));
   zxv_export("kde_random", zxv_bind(st_kde, zx_bool(1)));
