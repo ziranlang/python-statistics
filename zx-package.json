@@ -5,7 +5,7 @@
   "description": "Python interfaces for statistics.",
   "dependencies": {
     "ziran/python": "93a698db5b7e4aba19086c047ad27a6e32f2c03b",
-    "ziran/python-random": "a03df19e6e0ecd8a99189ffd5d205574f55a667c",
+    "ziran/python-random": "dfade56fd4644c8b69934043287770dc3aa259c6",
     "ziran/statistics": "c7901fd284b05afbcfdc171655e0c90b47f777c3"
   },
   "entries": {
