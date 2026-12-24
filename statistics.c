@@ -145,6 +145,23 @@ static Value own_median(Value data, int kind) {
 }
 
 /* The middle of the data keeps its own type. Between two values it is a float. */
+/* The generic median: data sorted with the program's own `<`, the middle value,
+   and the two middles combined with `+` and `/` as CPython's does. The sort and
+   the operators come from the adapter ($numericModule), which links them only
+   when a program reaches median with data that is not a plain number list. */
+static Value py_sort, py_binary;
+
+static Value generic_median(Value data, int kind) {
+  Value work = py_to_array(data);
+  zxv_call3(py_sort, work, zxv_null(), zxv_boolean(0));
+  size_t n = (size_t)zxv_length(work);
+  if (n % 2 || kind) {
+    return zxv_get(work, kind > 0 ? n / 2 : (n - 1) / 2);
+  }
+  Value a = zxv_get(work, (n - 1) / 2), b = zxv_get(work, n / 2);
+  return zxv_call3(py_binary, zx("/"), zxv_call3(py_binary, zx("+"), a, b), zx(2));
+}
+
 static Value st_median_kind(Value ctx, Value args, int kind) {
   Value kw, data;
   size_t argc = py_split_args(args, &kw), n = 0;
@@ -154,6 +171,13 @@ static Value st_median_kind(Value ctx, Value args, int kind) {
   }
   if (has_own_numbers(data)) {
     return own_median(data, kind);
+  }
+  int plain = 1;
+  for (size_t i = 0; i < (size_t)zx_length(data) && plain; i++) {
+    plain = py_is_real(zxv_get(data, zxv_number((double)i)));
+  }
+  if (!plain) {
+    return generic_median(data, kind);
   }
   double *xs = read_doubles(data, &n, "");
   Sample *samples = malloc(n * sizeof *samples);
@@ -730,6 +754,8 @@ static Value normal_ctor(Value ctx, Value args) {
 
 static Value python_numeric(Value unused, Value args) {
   (void)unused;
+  py_sort = zx_get(args, 2);
+  py_binary = zx_get(args, 3);
   Value factory = zx_get(args, 0), ctx = py_numeric_context(factory, zx_undefined());
   Value result = zx_object();
   zx_set(result, "mean", zxv_bind(st_mean, ctx));
