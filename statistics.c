@@ -153,13 +153,14 @@ static Value py_sort, py_binary;
 
 static Value generic_median(Value data, int kind) {
   Value work = py_to_array(data);
-  zxv_call3(py_sort, work, zxv_null(), zxv_boolean(0));
+  zxv_call(py_sort, zx_list(work, zxv_null(), zxv_boolean(0)));
   size_t n = (size_t)zxv_length(work);
   if (n % 2 || kind) {
     return zxv_get(work, kind > 0 ? n / 2 : (n - 1) / 2);
   }
   Value a = zxv_get(work, (n - 1) / 2), b = zxv_get(work, n / 2);
-  return zxv_call3(py_binary, zx("/"), zxv_call3(py_binary, zx("+"), a, b), zx(2));
+  return zxv_call(py_binary,
+                  zx_list(zx("/"), zxv_call(py_binary, zx_list(zx("+"), a, b)), zx(2)));
 }
 
 static Value st_median_kind(Value ctx, Value args, int kind) {
