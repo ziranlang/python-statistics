@@ -156,9 +156,10 @@ static Value generic_median(Value data, int kind) {
   zxv_call(py_sort, zx_list(work, zxv_null(), zxv_boolean(0)));
   size_t n = (size_t)zxv_length(work);
   if (n % 2 || kind) {
-    return zxv_get(work, kind > 0 ? n / 2 : (n - 1) / 2);
+    return zxv_get(work, zxv_number((double)(kind > 0 ? n / 2 : (n - 1) / 2)));
   }
-  Value a = zxv_get(work, (n - 1) / 2), b = zxv_get(work, n / 2);
+  Value a = zxv_get(work, zxv_number((double)((n - 1) / 2))),
+        b = zxv_get(work, zxv_number((double)(n / 2)));
   return zxv_call(py_binary,
                   zx_list(zx("/"), zxv_call(py_binary, zx_list(zx("+"), a, b)), zx(2)));
 }
