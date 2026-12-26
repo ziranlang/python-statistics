@@ -69,7 +69,7 @@ static double *read_doubles(zx_value iterable, size_t *out_n, const char *empty)
   double *buf = (double *)malloc(n * sizeof(double));
   for (size_t i = 0; i < n; i++) {
     zx_value item = zxv_get(arr, zxv_number((double)i));
-    if (!py_is_real(item)) {
+    if (!zxv_is_number(item) && !py_is_real(item)) {
       free(buf);
       py_throw_val("TypeError", zx_join("can't convert type '", py_type_name(item),
                                         "' to numerator/denominator"));
@@ -383,7 +383,8 @@ typedef struct {
   size_t n;
 } Relation;
 
-static Relation relate(Value x, Value y, const char *name, int through_origin) {
+static Relation relate(Value x, Value y, const char *name, int through_origin,
+                       int squares) {
   size_t nx = 0, ny = 0;
   double *xs = read_doubles(x, &nx, ""), *ys = read_doubles(y, &ny, "");
   if (nx != ny || nx < 2) {
@@ -407,20 +408,24 @@ static Relation relate(Value x, Value y, const char *name, int through_origin) {
     }
   }
   r.xy = ziran_exact_product(xs, ys, nx, none, none).high;
-  r.xx = ziran_exact_product(xs, xs, nx, none, none).high;
-  r.yy = ziran_exact_product(ys, ys, nx, none, none).high;
+  if (squares >= 1) {
+    r.xx = ziran_exact_product(xs, xs, nx, none, none).high;
+  }
+  if (squares >= 2) {
+    r.yy = ziran_exact_product(ys, ys, nx, none, none).high;
+  }
   free(xs);
   free(ys);
   return r;
 }
 
 static zx_value st_covariance(zx_value ctx, zx_value args) {
-  Relation r = relate(zx_get(args, 0), zx_get(args, 1), "covariance", 0);
+  Relation r = relate(zx_get(args, 0), zx_get(args, 1), "covariance", 0, 0);
   return py_float(ctx, r.xy / (double)(r.n - 1));
 }
 
 static zx_value st_correlation(zx_value ctx, zx_value args) {
-  Relation r = relate(zx_get(args, 0), zx_get(args, 1), "correlation", 0);
+  Relation r = relate(zx_get(args, 0), zx_get(args, 1), "correlation", 0, 2);
   if (r.xx == 0.0 || r.yy == 0.0) {
     fail("at least one of the inputs is constant");
   }
@@ -439,7 +444,7 @@ static zx_value st_linear_regression(zx_value ctx, zx_value args) {
   int through_origin = zx_truth(py_arg(args, argc, 2, kw, "proportional", zx_bool(0)));
   Relation r = relate(py_require_arg(args, argc, 0, kw, "x"),
                       py_require_arg(args, argc, 1, kw, "y"), "linear regression",
-                      through_origin);
+                      through_origin, 1);
   if (r.xx == 0.0) {
     fail("x is constant");
   }
