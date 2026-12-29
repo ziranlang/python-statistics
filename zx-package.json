@@ -4,8 +4,8 @@
   "license": "BSD-3-Clause",
   "description": "Python interfaces for statistics.",
   "dependencies": {
-    "ziran/python": "274a4d9f9a3b00f8d2525c739587004608c4ec1f",
-    "ziran/python-random": "329f453785f6f9e1a96da1bef1f0180cc9172898",
+    "ziran/python": "3a2f0f51a94681eb4298cbba0eb2585acd3d3a61",
+    "ziran/python-random": "1888f8b88b9743af1309e95797fe458a7ef0805c",
     "ziran/statistics": "82a61972596950c05384da79278e3ba83dd0d4b1"
   },
   "entries": {
